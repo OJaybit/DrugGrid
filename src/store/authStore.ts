@@ -2,27 +2,18 @@ import { create } from 'zustand'
 import { supabase } from '@/lib/supabase'
 import type { Database } from '@/types/database'
 
-interface User {
-  id: string
-  hospital_id: string
-  name: string
-  email: string
-  role: 'nurse' | 'matron'
-}
-
-interface Hospital {
-  id: string
-  hospital_name: string
-  hospital_code: string
-  created_at?: string
-}
+type UserRow = Database['public']['Tables']['users']['Row']
+type UserInsert = Database['public']['Tables']['users']['Insert']
+type HospitalRow = Database['public']['Tables']['hospitals']['Row']
+type HospitalInsert = Database['public']['Tables']['hospitals']['Insert']
+type AuditLogInsert = Database['public']['Tables']['audit_logs']['Insert']
 
 interface AuthState {
-  user: User | null
-  hospital: Hospital | null
+  user: UserRow | null
+  hospital: HospitalRow | null
   isLoading: boolean
-  setUser: (user: User | null) => void
-  setHospital: (hospital: Hospital | null) => void
+  setUser: (user: UserRow | null) => void
+  setHospital: (hospital: HospitalRow | null) => void
   signIn: (email: string, password: string, hospitalCode: string) => Promise<void>
   signUp: (email: string, password: string, name: string, hospitalCode: string, role: 'nurse' | 'matron') => Promise<void>
   registerHospital: (hospitalName: string, hospitalCode: string, adminEmail: string, adminPassword: string, adminName: string) => Promise<void>
@@ -41,24 +32,18 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   signIn: async (email, password, hospitalCode) => {
     const { data: hospitalData, error: hospitalError } = await supabase
-      .from('hospitals')
+      .from<HospitalRow>('hospitals')
       .select('*')
       .eq('hospital_code', hospitalCode)
       .maybeSingle()
 
-    if (hospitalError || !hospitalData) {
-      throw new Error('Invalid hospital code')
-    }
+    if (hospitalError || !hospitalData) throw new Error('Invalid hospital code')
 
-    const { data: authData, error: authError } = await supabase.auth.signInWithPassword({
-      email,
-      password,
-    })
-
-    if (authError) throw authError
+    const { data: authData, error: authError } = await supabase.auth.signInWithPassword({ email, password })
+    if (authError || !authData.user) throw authError ?? new Error('Failed to sign in')
 
     const { data: userData, error: userError } = await supabase
-      .from('users')
+      .from<UserRow>('users')
       .select('*')
       .eq('id', authData.user.id)
       .eq('hospital_id', hospitalData.id)
@@ -70,96 +55,66 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
 
     set({ user: userData, hospital: hospitalData })
-
     await get().createAuditLog('User signed in')
   },
 
   signUp: async (email, password, name, hospitalCode, role) => {
     const { data: hospitalData, error: hospitalError } = await supabase
-      .from('hospitals')
+      .from<HospitalRow>('hospitals')
       .select('*')
       .eq('hospital_code', hospitalCode)
       .maybeSingle()
 
-    if (hospitalError || !hospitalData) {
-      throw new Error('Invalid hospital code')
-    }
+    if (hospitalError || !hospitalData) throw new Error('Invalid hospital code')
 
-    const { data: authData, error: authError } = await supabase.auth.signUp({
-      email,
-      password,
-    })
+    const { data: authData, error: authError } = await supabase.auth.signUp({ email, password })
+    if (authError || !authData.user) throw authError ?? new Error('Failed to create user')
 
-    if (authError) throw authError
-    if (!authData.user) throw new Error('Failed to create user')
-
-    const { error: userError } = await supabase.from('users').insert({
-      id: authData.user.id,
-      hospital_id: hospitalData.id,
-      name,
-      email,
-      role,
-    })
+    const { error: userError } = await supabase
+      .from<UserInsert>('users')
+      .insert({
+        id: authData.user.id,
+        hospital_id: hospitalData.id,
+        name,
+        email,
+        role,
+      })
 
     if (userError) {
       await supabase.auth.admin.deleteUser(authData.user.id)
       throw userError
     }
 
-    const userData: User = {
-      id: authData.user.id,
-      hospital_id: hospitalData.id,
-      name,
-      email,
-      role,
-    }
-
-    set({ user: userData, hospital: hospitalData })
-
+    set({ user: { id: authData.user.id, hospital_id: hospitalData.id, name, email, role, created_at: new Date().toISOString() }, hospital: hospitalData })
     await get().createAuditLog('User registered')
   },
 
   registerHospital: async (hospitalName, hospitalCode, adminEmail, adminPassword, adminName) => {
     const { data: existingHospital } = await supabase
-      .from('hospitals')
+      .from<HospitalRow>('hospitals')
       .select('*')
       .eq('hospital_code', hospitalCode)
       .maybeSingle()
 
-    if (existingHospital) {
-      throw new Error('Hospital code already exists')
-    }
+    if (existingHospital) throw new Error('Hospital code already exists')
 
     const { data: hospitalData, error: hospitalError } = await supabase
-      .from('hospitals')
-      .insert({
-        hospital_name: hospitalName,
-        hospital_code: hospitalCode,
-      })
+      .from<HospitalInsert>('hospitals')
+      .insert({ hospital_name: hospitalName, hospital_code: hospitalCode })
       .select()
       .single()
 
-    if (hospitalError) throw hospitalError
+    if (hospitalError || !hospitalData) throw hospitalError
 
-    const { data: authData, error: authError } = await supabase.auth.signUp({
-      email: adminEmail,
-      password: adminPassword,
-    })
-
-    if (authError) {
+    const { data: authData, error: authError } = await supabase.auth.signUp({ email: adminEmail, password: adminPassword })
+    if (authError || !authData.user) {
       await supabase.from('hospitals').delete().eq('id', hospitalData.id)
-      throw authError
+      throw authError ?? new Error('Failed to create admin user')
     }
 
-    if (!authData.user) throw new Error('Failed to create admin user')
-
-    const { error: userError } = await supabase.from('users').insert({
-      id: authData.user.id,
-      hospital_id: hospitalData.id,
-      name: adminName,
-      email: adminEmail,
-      role: 'matron',
-    })
+    const { error: userError } = await supabase
+      .from<UserInsert>('users')
+      .insert({ id: authData.user.id, hospital_id: hospitalData.id, name: adminName, email: adminEmail, role: 'matron' })
 
     if (userError) {
       await supabase.auth.admin.deleteUser(authData.user.id)
@@ -167,16 +122,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       throw userError
     }
 
-    const userData: User = {
-      id: authData.user.id,
-      hospital_id: hospitalData.id,
-      name: adminName,
-      email: adminEmail,
-      role: 'matron',
-    }
-
-    set({ user: userData, hospital: hospitalData })
-
+    set({ user: { id: authData.user.id, hospital_id: hospitalData.id, name: adminName, email: adminEmail, role: 'matron', created_at: new Date().toISOString() }, hospital: hospitalData })
     await get().createAuditLog('Hospital registered')
   },
 
@@ -189,32 +135,23 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   checkSession: async () => {
     try {
       const { data: { user: authUser } } = await supabase.auth.getUser()
-
-      if (!authUser) {
-        set({ user: null, hospital: null, isLoading: false })
-        return
-      }
+      if (!authUser) { set({ user: null, hospital: null, isLoading: false }); return }
 
       const { data: userData } = await supabase
-        .from('users')
+        .from<UserRow>('users')
         .select('*')
         .eq('id', authUser.id)
         .maybeSingle()
-
-      if (!userData) {
-        await supabase.auth.signOut()
-        set({ user: null, hospital: null, isLoading: false })
-        return
-      }
+      if (!userData) { await supabase.auth.signOut(); set({ user: null, hospital: null, isLoading: false }); return }
 
       const { data: hospitalData } = await supabase
-        .from('hospitals')
+        .from<HospitalRow>('hospitals')
         .select('*')
         .eq('id', userData.hospital_id)
         .maybeSingle()
 
-      set({ user: userData, hospital: hospitalData, isLoading: false })
-    } catch (error) {
+      set({ user: userData, hospital: hospitalData ?? null, isLoading: false })
+    } catch {
       set({ user: null, hospital: null, isLoading: false })
     }
   },
@@ -224,12 +161,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     if (!user || !hospital) return
 
     try {
-      await supabase.from('audit_logs').insert({
-        hospital_id: hospital.id,
-        user_id: user.id,
-        action,
-        affected_record: affectedRecord || null,
-      })
+      await supabase
+        .from<AuditLogInsert>('audit_logs')
+        .insert({
+          hospital_id: hospital.id,
+          user_id: user.id,
+          action,
+          affected_record: affectedRecord ?? null,
+          timestamp: new Date().toISOString(),
+        })
     } catch (error) {
       console.error('Failed to create audit log:', error)
     }
